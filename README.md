@@ -1,5 +1,7 @@
 # mcp-docs-rag MCP Server
 
+[![smithery badge](https://smithery.ai/badge/@kazuph/mcp-docs-rag)](https://smithery.ai/server/@kazuph/mcp-docs-rag)
+
 RAG (Retrieval-Augmented Generation) for documents in a local directory
 
 This is a TypeScript-based MCP server that implements a RAG system for documents stored in a local directory. It allows users to query documents using LLMs with context from locally stored repositories and text files.
@@ -72,6 +74,14 @@ export GEMINI_API_KEY=your-api-key-here
 You can obtain a Gemini API key from the [Google AI Studio](https://makersuite.google.com/app/apikey) website. Add this key to your shell profile or include it in the environment configuration for Claude Desktop.
 
 ## Installation
+
+### Installing via Smithery
+
+To install RAG Server for Documents for Claude Desktop automatically via [Smithery](https://smithery.ai/server/@kazuph/mcp-docs-rag):
+
+```bash
+npx -y @smithery/cli install @kazuph/mcp-docs-rag --client claude
+```
 
 To use with Claude Desktop, add the server config:
 

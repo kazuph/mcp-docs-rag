@@ -1,0 +1,24 @@
+# Smithery configuration file: https://smithery.ai/docs/config#smitheryyaml
+
+startCommand:
+  type: stdio
+  configSchema:
+    # JSON Schema defining the configuration options for the MCP.
+    type: object
+    required:
+      - docsPath
+      - geminiApiKey
+    properties:
+      docsPath:
+        type: string
+        description: Path to the documents directory
+      geminiApiKey:
+        type: string
+        description: Google Gemini API key for document indexing and querying
+  commandFunction:
+    # A JS function that produces the CLI command based on the given config to start the MCP on stdio.
+    |-
+    (config) => ({ command: 'node', args: ['build/index.js'], env: { DOCS_PATH: config.docsPath, GEMINI_API_KEY: config.geminiApiKey } })
+  exampleConfig:
+    docsPath: /home/user/docs
+    geminiApiKey: YOUR_GEMINI_API_KEY
