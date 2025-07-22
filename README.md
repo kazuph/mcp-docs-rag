@@ -2,6 +2,10 @@
 
 RAG (Retrieval-Augmented Generation) for documents in a local directory
 
+<a href="https://glama.ai/mcp/servers/@kazuph/mcp-docs-rag">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@kazuph/mcp-docs-rag/badge" alt="Docs RAG Server MCP server" />
+</a>
+
 This is a TypeScript-based MCP server that implements a RAG system for documents stored in a local directory. It allows users to query documents using LLMs with context from locally stored repositories and text files.
 
 ## Features
