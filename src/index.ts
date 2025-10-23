@@ -6,6 +6,7 @@
  * - List available documents as resources
  * - Read and query documents using RAG
  * - Add new documents via git clone or wget
+ * - Uses Ollama for local embeddings and LLM.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -27,22 +28,24 @@ import {
   VectorStoreIndex,
   Document,
   storageContextFromDefaults,
-  SimpleVectorStore,
-  CallbackManager,
-  Settings
+  SimpleVectorStore, // Note: SimpleVectorStore might be in core or vectorStores depending on version
+  Settings,
 } from "llamaindex";
-import { Gemini, GEMINI_MODEL, GeminiEmbedding } from "@llamaindex/google";
+// Import Ollama models
+import { Ollama, OllamaEmbedding } from "@llamaindex/ollama"; // *** CHANGED ***
 
 const execAsync = promisify(exec);
 
-// GEMINI_API_KEYをGOOGLE_API_KEYにマッピング（ライブラリが自動的に取得するため）
-if (process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY) {
-  process.env.GOOGLE_API_KEY = process.env.GEMINI_API_KEY;
-}
+// --- Ollama Configuration --- // *** NEW ***
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
+const OLLAMA_EMBED_MODEL = process.env.OLLAMA_EMBED_MODEL || "nomic-embed-text";
+const OLLAMA_CHAT_MODEL = process.env.OLLAMA_CHAT_MODEL || "llama3.1";
+// --- End Ollama Configuration ---
 
 // Get docs path from environment variable, with fallback
-// エクスポート可能にするために変数をexportします
-export const DOCS_PATH = process.env.DOCS_PATH || path.join(process.env.HOME || process.env.USERPROFILE || '', 'docs');
+export const DOCS_PATH =
+  process.env.DOCS_PATH ||
+  path.join(process.env.HOME || process.env.USERPROFILE || "", "docs");
 
 // Ensure docs directory exists
 if (!fs.existsSync(DOCS_PATH)) {
@@ -50,247 +53,340 @@ if (!fs.existsSync(DOCS_PATH)) {
 }
 
 // Ensure .indices directory exists
-export const INDICES_PATH = path.join(DOCS_PATH, '.indices');
+export const INDICES_PATH = path.join(DOCS_PATH, ".indices");
 if (!fs.existsSync(INDICES_PATH)) {
   fs.mkdirSync(INDICES_PATH, { recursive: true });
 }
 
 // Store indices for each document
-const indices: Record<string, { index: VectorStoreIndex, description: string }> = {};
+const indices: Record<string, { index: VectorStoreIndex; description: string }> =
+  {};
 
 /**
  * Normalizes a repository name from its URL or path
  */
 export function normalizeRepoName(repoUrl: string): string {
-  const parts = repoUrl.split('/');
-  return parts[parts.length - 1].replace('.git', '');
+  const parts = repoUrl.split("/");
+  return parts[parts.length - 1].replace(".git", "");
 }
 
 /**
  * Lists all available documents in the docs directory
  */
-export async function listDocuments(): Promise<Array<{ id: string, name: string, path: string, description: string }>> {
-  const documents: Array<{ id: string, name: string, path: string, description: string }> = [];
-  
+export async function listDocuments(): Promise<
+  Array<{ id: string; name: string; path: string; description: string }>
+> {
+  const documents: Array<{
+    id: string;
+    name: string;
+    path: string;
+    description: string;
+  }> = [];
+
   const entries = fs.readdirSync(DOCS_PATH, { withFileTypes: true });
-  
+
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-    
+    // Skip hidden files/dirs like .indices
+    if (entry.name.startsWith(".")) continue;
+
     const entryPath = path.join(DOCS_PATH, entry.name);
-    
-    // Gitリポジトリかテキストファイルかを判断
-    let isGitRepo = false;
-    try {
-      // .gitディレクトリが存在するか確認
-      const gitPath = path.join(entryPath, '.git');
-      isGitRepo = fs.existsSync(gitPath) && fs.statSync(gitPath).isDirectory();
-    } catch (error) {
-      // エラーが発生した場合はGitリポジトリではない
-      isGitRepo = false;
+    let description = "";
+    let effectivePath = entryPath; // Path used for reading/indexing
+
+    if (entry.isDirectory()) {
+        // Check if it's a Git repo
+        const gitPath = path.join(entryPath, '.git');
+        const isGitRepo = fs.existsSync(gitPath) && fs.statSync(gitPath).isDirectory();
+        if (isGitRepo) {
+             description = `Git repository: ${entry.name}`;
+             // For Git repos, we'll index the directory content
+        } else {
+             // Check for index.txt within a non-git directory
+             const indexPath = path.join(entryPath, 'index.txt');
+             const hasIndexFile = fs.existsSync(indexPath) && fs.statSync(indexPath).isFile();
+             if(hasIndexFile) {
+                 description = `Text document (folder): ${entry.name}`;
+                 effectivePath = indexPath; // Index the index.txt file
+             } else {
+                 // Could be a directory added manually, or a text file dir structure
+                 // Treat as a generic directory to index files within
+                 description = `Directory (non-repo): ${entry.name}`;
+             }
+        }
+        documents.push({
+            id: entry.name,
+            name: entry.name,
+            path: effectivePath, // Use the effective path for indexing
+            description: description,
+          });
+
+    } else if (entry.isFile() && entry.name.endsWith(".txt")) {
+        // Handle standalone .txt files directly in DOCS_PATH (if desired)
+        // This part was missing logic in the original, adding basic handling
+        description = `Text file: ${entry.name}`;
+        documents.push({
+            id: entry.name,
+            name: entry.name,
+            path: entryPath, // Path to the file itself
+            description: description,
+        });
     }
-    
-    // index.txtファイルがあるか確認
-    const indexPath = path.join(entryPath, 'index.txt');
-    const hasIndexFile = fs.existsSync(indexPath) && fs.statSync(indexPath).isFile();
-    
-    if (isGitRepo) {
-      documents.push({
-        id: entry.name,
-        name: entry.name,
-        path: entryPath,
-        description: `Git repository: ${entry.name}`,
-      });
-    } else if (hasIndexFile) {
-      documents.push({
-        id: entry.name,
-        name: entry.name,
-        path: indexPath,
-        description: `Text document: ${entry.name}`,
-      });
-    }
+
   }
-  
+
   return documents;
 }
 
 /**
- * ディレクトリ内のファイルを再帰的に読み込む関数
- * @param dirPath 対象ディレクトリのパス
- * @returns ドキュメントの配列
+ * Recursively reads files in a directory for indexing.
+ * @param dirPath The directory path to read.
+ * @returns An array of LlamaIndex Document objects.
  */
-export async function readDirectoryRecursively(dirPath: string): Promise<Document[]> {
+export async function readDirectoryRecursively(
+  dirPath: string
+): Promise<Document[]> {
   const result: Document[] = [];
   const entries = fs.readdirSync(dirPath, { withFileTypes: true });
 
   for (const entry of entries) {
     const fullPath = path.join(dirPath, entry.name);
-    
+
+    // Skip hidden files/directories and .git directory
+    if (entry.name.startsWith(".") || entry.name === ".git") {
+      continue;
+    }
+
     if (entry.isDirectory()) {
-      // サブディレクトリを再帰的に処理
       const subdirDocs = await readDirectoryRecursively(fullPath);
       result.push(...subdirDocs);
-    } else if (entry.isFile() && !entry.name.startsWith('.')) {
-      // ファイルを処理
-      try {
-        const content = fs.readFileSync(fullPath, 'utf-8');
-        // ファイルの相対パスを保存（DOCS_PATHからの相対パス）
-        const relativePath = path.relative(DOCS_PATH, fullPath);
-        result.push(new Document({ 
-          text: content, 
-          metadata: { 
-            name: entry.name, 
-            source: fullPath,
-            path: relativePath
-          } 
-        }));
-      } catch (error: any) {
-        console.warn(`Failed to read file ${fullPath}: ${error.message}`);
+    } else if (entry.isFile()) {
+      // Basic check for text-like files, can be expanded
+      const isTextFile = /\.(txt|md|js|ts|py|json|yaml|html|css|sh)$/i.test(
+        entry.name
+      );
+      if (isTextFile) {
+        try {
+          const content = fs.readFileSync(fullPath, "utf-8");
+          // Use relative path for metadata if needed, or keep full path
+          const relativePath = path.relative(DOCS_PATH, fullPath);
+          result.push(
+            new Document({
+              text: content,
+              metadata: {
+                name: entry.name,
+                source: fullPath, // Keep full path for reference
+                path: relativePath, // Relative path might be useful
+              },
+            })
+          );
+        } catch (error: any) {
+          console.warn(`Failed to read file ${fullPath}: ${error.message}`);
+        }
+      } else {
+         console.warn(`Skipping non-text file: ${fullPath}`);
       }
     }
   }
-  
+
   return result;
 }
 
 /**
- * Load and index a document
- * 存在しないドキュメントの場合は自動的に作成を試みる
+ * Load and index a document. Creates index if it doesn't exist.
+ * Uses Ollama for embeddings and LLM.
  */
-export async function loadDocument(documentId: string): Promise<VectorStoreIndex> {
+export async function loadDocument(
+  documentId: string
+): Promise<VectorStoreIndex> {
   if (indices[documentId]?.index) {
     return indices[documentId].index;
   }
 
-  let documents = await listDocuments();
-  let document = documents.find(c => c.id === documentId);
-  
-  // ドキュメントが存在しない場合はエラーをスロー
-  if (!document) {
-    throw new Error(`Document not found: ${documentId}`);
+  const documentsList = await listDocuments();
+  const documentInfo = documentsList.find((c) => c.id === documentId);
+
+  if (!documentInfo) {
+    throw new Error(`Document metadata not found for ID: ${documentId}. Ensure it exists in ${DOCS_PATH}.`);
   }
 
-  let documentItems: Document[] = [];
-  
-  if (fs.statSync(document.path).isDirectory()) {
-    // ディレクトリを再帰的に処理
-    documentItems = await readDirectoryRecursively(document.path);
-    
-    // 空のドキュメントリストの場合にフォールバックメッセージを追加
-    if (documentItems.length === 0) {
-      console.warn(`No documents found in document: ${documentId}`);
-      documentItems.push(new Document({ 
-        text: `This document (${document.name}) appears to be empty. Please check if files exist at path: ${document.path}`, 
-        metadata: { name: 'empty-notice', source: document.path } 
-      }));
+  let llamaDocs: Document[] = [];
+  const docStat = fs.statSync(documentInfo.path);
+
+  if (docStat.isDirectory()) {
+    console.log(`Indexing directory: ${documentInfo.path}`);
+    llamaDocs = await readDirectoryRecursively(documentInfo.path);
+    if (llamaDocs.length === 0) {
+      console.warn(`No indexable files found in directory: ${documentInfo.path}`);
+       // Add a placeholder document to avoid errors with empty indexes
+       llamaDocs.push(new Document({
+         text: `No indexable content found in document directory '${documentInfo.name}'. Path: ${documentInfo.path}`,
+         metadata: { name: 'empty-notice', source: documentInfo.path }
+       }));
+    }
+  } else if (docStat.isFile()) {
+    console.log(`Indexing file: ${documentInfo.path}`);
+    try {
+        const text = fs.readFileSync(documentInfo.path, "utf-8");
+        llamaDocs = [
+            new Document({
+            text,
+            metadata: { name: documentInfo.id, source: documentInfo.path },
+            }),
+        ];
+    } catch(error: any) {
+        throw new Error(`Failed to read document file ${documentInfo.path}: ${error.message}`);
     }
   } else {
-    // Process single file
-    const text = fs.readFileSync(document.path, 'utf-8');
-    documentItems = [new Document({ text, metadata: { name: document.id, source: document.path } })];
+     throw new Error(`Document path is neither a file nor a directory: ${documentInfo.path}`);
   }
-  
-  // Gemini埋め込みモデルを設定
-  const geminiEmbed = new GeminiEmbedding();
-  
-  // Gemini LLMモデルを設定
-  const gemini = new Gemini({
-    model: GEMINI_MODEL.GEMINI_2_0_FLASH
+
+
+  console.log(`Found ${llamaDocs.length} file(s)/chunk(s) to index for document '${documentId}'.`);
+
+
+  // --- Use Ollama Embedding --- // *** CHANGED ***
+  console.log(`Using Ollama embedding model: ${OLLAMA_EMBED_MODEL} from ${OLLAMA_BASE_URL}`);
+  const ollamaEmbed = new OllamaEmbedding({
+    model: OLLAMA_EMBED_MODEL,
   });
-  
-  // グローバル設定に埋め込みモデルとLLMを設定（これをグローバルに保持）
-  Settings.embedModel = geminiEmbed;
-  Settings.llm = gemini;
-  
+
+  // --- Use Ollama LLM --- // *** CHANGED ***
+  console.log(`Using Ollama chat model: ${OLLAMA_CHAT_MODEL} from ${OLLAMA_BASE_URL}`);
+  const ollamaLLM = new Ollama({
+    model: OLLAMA_CHAT_MODEL,
+  });
+
+  // Set models globally for LlamaIndex operations
+  Settings.embedModel = ollamaEmbed;
+  Settings.llm = ollamaLLM as any;
+  // --- End Ollama Setup ---
+
+  const persistDir = path.join(INDICES_PATH, documentId);
+  console.log(`Using persistence directory: ${persistDir}`);
+
   // Create storage context
-  const storageContext = await storageContextFromDefaults({
-    persistDir: path.join(DOCS_PATH, '.indices', documentId),
-  });
-  
+  const storageContext = await storageContextFromDefaults({ persistDir });
+
   // Create index
-  const index = await VectorStoreIndex.fromDocuments(documentItems, {
+  console.log(`Creating or loading index for '${documentId}'...`);
+  const index = await VectorStoreIndex.fromDocuments(llamaDocs, {
     storageContext,
   });
-  
-  // Save index for future use
-  indices[documentId] = { 
-    index, 
-    description: document.description 
+  console.log(`Index ready for '${documentId}'.`);
+
+  // Cache index
+  indices[documentId] = {
+    index,
+    description: documentInfo.description,
   };
-  
+
   return index;
 }
 
 /**
  * Clone a git repository to the docs directory
- * @param repoUrl URL of the Git repository to clone
- * @param subdirectory Optional specific subdirectory to sparse checkout
- * @param documentName Optional custom name for the document
  */
-export async function cloneRepository(repoUrl: string, subdirectory?: string, documentName?: string): Promise<{ name: string; exists: boolean }> {
-  // Use custom document name if provided, otherwise normalize repo name
+export async function cloneRepository(
+  repoUrl: string,
+  subdirectory?: string,
+  documentName?: string
+): Promise<{ name: string; exists: boolean }> {
   const repoName = documentName || normalizeRepoName(repoUrl);
   const repoPath = path.join(DOCS_PATH, repoName);
-  
-  // Check if repository already exists
+
   if (fs.existsSync(repoPath)) {
-    // Document already exists, don't update it
+     console.log(`Repository directory '${repoName}' already exists. Skipping clone.`);
     return { name: repoName, exists: true };
   } else {
-    if (subdirectory) {
-      // Clone with sparse-checkout for specific subdirectory
-      await execAsync(`mkdir -p "${repoPath}" && cd "${repoPath}" && \
-                      git init && \
-                      git remote add origin ${repoUrl} && \
-                      git config core.sparseCheckout true && \
-                      git config --local core.autocrlf false && \
-                      echo "${subdirectory}/*" >> .git/info/sparse-checkout && \
-                      git pull --depth=1 origin main || git pull --depth=1 origin master`);
-    } else {
-      // Normal clone for the entire repository
-      await execAsync(`cd "${DOCS_PATH}" && git clone ${repoUrl}`);
+    console.log(`Cloning repository '${repoUrl}' into '${repoName}'...`);
+    try {
+        if (subdirectory) {
+        console.log(`Performing sparse checkout for subdirectory: ${subdirectory}`);
+        // Ensure parent directory exists first
+        fs.mkdirSync(path.dirname(repoPath), { recursive: true });
+        // Create the target directory before initializing git inside it
+        fs.mkdirSync(repoPath);
+
+        await execAsync(
+            `cd "${repoPath}" && \
+            git init && \
+            git remote add origin ${repoUrl} && \
+            git config core.sparseCheckout true && \
+            git config --local core.autocrlf false && \
+            echo "${subdirectory}/*" >> .git/info/sparse-checkout && \
+            git pull --depth=1 origin main || git pull --depth=1 origin master`
+        );
+        } else {
+        await execAsync(`git clone --depth=1 ${repoUrl} "${repoPath}"`);
+        }
+        console.log(`Successfully cloned repository '${repoName}'.`);
+    } catch (error: any) {
+        console.error(`Failed to clone repository ${repoUrl}: ${error.message}`);
+        // Attempt to clean up partially created directory if clone failed
+        if (fs.existsSync(repoPath)) {
+            try {
+                fs.rmSync(repoPath, { recursive: true, force: true });
+                console.log(`Cleaned up partially created directory: ${repoPath}`);
+            } catch (cleanupError: any) {
+                console.error(`Error during cleanup of ${repoPath}: ${cleanupError.message}`);
+            }
+        }
+        throw new Error(`Failed to clone repository: ${error.message}`); // Re-throw error after logging
     }
+
+    return { name: repoName, exists: false };
   }
-  
-  return { name: repoName, exists: false };
 }
 
+
 /**
- * Download a file from URL to the docs directory
- * @param fileUrl ダウンロードするファイルのURL
- * @param documentName ドキュメント名（ディレクトリ名として使用）
+ * Download a file from URL to the docs directory, placing it inside a folder named `documentName` as `index.txt`.
  */
-export async function downloadFile(fileUrl: string, documentName: string): Promise<{ name: string; exists: boolean }> {
-  // ドキュメント用のディレクトリを作成
+export async function downloadFile(
+  fileUrl: string,
+  documentName: string
+): Promise<{ name: string; exists: boolean }> {
   const docDir = path.join(DOCS_PATH, documentName);
-  
-  // ディレクトリが存在する場合は更新せずに通知
+
   if (fs.existsSync(docDir)) {
+    console.log(`Document directory '${documentName}' already exists. Skipping download.`);
+    // Check if index.txt exists within, maybe provide more info?
     return { name: documentName, exists: true };
+  } else {
+    console.log(`Downloading file from '${fileUrl}' into document '${documentName}'...`);
+    try {
+        fs.mkdirSync(docDir, { recursive: true });
+        const filePath = path.join(docDir, "index.txt");
+        // Use wget with output redirection, ensure quotes handle special characters
+        await execAsync(`wget -O "${filePath}" "${fileUrl}"`);
+        console.log(`Successfully downloaded file into '${documentName}/index.txt'.`);
+        return { name: documentName, exists: false };
+    } catch (error: any) {
+        console.error(`Failed to download file ${fileUrl}: ${error.message}`);
+         // Attempt cleanup
+         if (fs.existsSync(docDir)) {
+            try {
+                fs.rmSync(docDir, { recursive: true, force: true });
+                console.log(`Cleaned up partially created directory: ${docDir}`);
+            } catch (cleanupError: any) {
+                console.error(`Error during cleanup of ${docDir}: ${cleanupError.message}`);
+            }
+        }
+        throw new Error(`Failed to download file: ${error.message}`); // Re-throw
+    }
   }
-  
-  // ディレクトリが存在しない場合は作成
-  fs.mkdirSync(docDir, { recursive: true });
-  
-  // ファイル名を取得（URLのパス部分の最後）
-  const fileName = path.basename(fileUrl);
-  
-  // index.txtとしてファイルを保存
-  const filePath = path.join(docDir, 'index.txt');
-  
-  // ファイルをダウンロード
-  await execAsync(`cd "${docDir}" && wget -O "index.txt" ${fileUrl}`);
-  
-  return { name: documentName, exists: false };
 }
+
+
+// --- MCP Server Setup --- (No changes needed below this line for Ollama integration)
 
 /**
  * Create MCP server
  */
 const server = new Server(
   {
-    name: "mcp-docs-rag",
-    version: "0.1.0",
+    name: "mcp-docs-rag-ollama", // Updated name
+    version: "0.1.1", // Bumped version
   },
   {
     capabilities: {
@@ -306,51 +402,66 @@ const server = new Server(
  */
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
   const documents = await listDocuments();
-  
+
   return {
-    resources: documents.map(document => ({
+    resources: documents.map((document) => ({
       uri: `docs:///${document.id}`,
-      mimeType: "text/plain",
+      mimeType: "text/plain", // Keep as plain text for simplicity
       name: document.name,
-      description: document.description
-    }))
+      description: document.description,
+    })),
   };
 });
 
 /**
- * Handler for reading a document
+ * Handler for reading a document resource (provides summary or file content)
  */
 server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   const url = new URL(request.params.uri);
-  const documentId = url.pathname.replace(/^\//, '');
-  
-  const documents = await listDocuments();
-  const document = documents.find(c => c.id === documentId);
-  
-  if (!document) {
-    throw new Error(`Document not found: ${documentId}`);
+  const documentId = url.pathname.replace(/^\//, "");
+
+  const documentsList = await listDocuments();
+  const documentInfo = documentsList.find((c) => c.id === documentId);
+
+  if (!documentInfo) {
+    throw new Error(`Document metadata not found for resource: ${documentId}`);
   }
-  
+
   let content: string;
-  
-  if (fs.statSync(document.path).isDirectory()) {
-    // List files in directory
-    const files = fs.readdirSync(document.path, { withFileTypes: true })
-      .filter(entry => entry.isFile())
-      .map(entry => entry.name);
-    
-    content = `Repository: ${document.name}\n\nFiles:\n${files.join('\n')}`;
+  const docStat = fs.statSync(documentInfo.path);
+
+
+  if (docStat.isDirectory()) {
+     // For directories (like Git repos), list top-level files/dirs as a summary
+     try {
+        const entries = fs.readdirSync(documentInfo.path, { withFileTypes: true });
+        const entryNames = entries
+            .filter(e => !e.name.startsWith('.')) // Exclude hidden
+            .map(e => e.isDirectory() ? `${e.name}/` : e.name);
+        content = `Directory: ${documentInfo.name}\n\nTop-level contents:\n${entryNames.join('\n')}\n\nUse 'rag_query' tool to search within this document.`;
+     } catch (error: any) {
+         content = `Error reading directory ${documentInfo.path}: ${error.message}`;
+     }
+  } else if (docStat.isFile()) {
+    // For single files (like index.txt), read the content
+     try {
+        content = fs.readFileSync(documentInfo.path, "utf-8");
+     } catch (error: any) {
+         content = `Error reading file ${documentInfo.path}: ${error.message}`;
+     }
   } else {
-    // Read file content
-    content = fs.readFileSync(document.path, 'utf-8');
+     content = `Error: Path ${documentInfo.path} is not a valid file or directory.`;
   }
-  
+
+
   return {
-    contents: [{
-      uri: request.params.uri,
-      mimeType: "text/plain",
-      text: content
-    }]
+    contents: [
+      {
+        uri: request.params.uri,
+        mimeType: "text/plain",
+        text: content,
+      },
+    ],
   };
 });
 
@@ -362,71 +473,79 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     tools: [
       {
         name: "list_documents",
-        description: "List all available documents in the DOCS_PATH directory. Always use this tool first to check if desired documents already exist before adding new ones.",
+        description:
+          "List all available documents in the DOCS_PATH directory. Use this tool when users ask: 'What documents are available?', 'Show me what you can search', 'List documents', or when you need to check existing documents before adding new ones. Always use this tool first to check if desired documents already exist before adding new ones.",
         inputSchema: {
           type: "object",
-          properties: {}
-        }
+          properties: {},
+        },
       },
       {
         name: "rag_query",
-        description: "Query a document using RAG. Note: If the index does not exist, it will be created when you query, which may take some time.",
+        description:
+          "Query a document using RAG (Retrieval-Augmented Generation). Use this tool when users ask questions about specific documents, want to search for information, or need to analyze document content. Examples: 'What does the documentation say about X?', 'Search for information about Y', 'Find examples of Z in the code', 'Analyze this document'. Note: If the index does not exist, it will be created automatically when you query, which may take some time the first time.",
         inputSchema: {
           type: "object",
           properties: {
             document_id: {
               type: "string",
-              description: "ID of the document to query"
+              description:
+                "ID of the document to query (must match a name from 'list_documents')",
             },
             query: {
               type: "string",
-              description: "Query to run against the document"
-            }
+              description: "Query text to run against the document's content",
+            },
           },
-          required: ["document_id", "query"]
-        }
+          required: ["document_id", "query"],
+        },
       },
       {
         name: "add_git_repository",
-        description: "Add a git repository to the docs directory with optional sparse checkout. Please do not use 'docs' in the document name.",
+        description:
+          "Adds a git repository to the local documents directory with optional sparse checkout of a subdirectory. Use this tool when users want to add GitHub repositories, clone codebases, or add documentation from Git repos. Examples: 'Add this GitHub repo', 'Clone the repository', 'Add the documentation from X repo', 'Include the Y project'. Please do not use 'docs' in the document name.",
         inputSchema: {
           type: "object",
           properties: {
             repository_url: {
               type: "string",
-              description: "URL of the git repository to clone"
+              description: "URL of the git repository to clone (e.g., https://github.com/user/repo.git)",
             },
             document_name: {
               type: "string",
-              description: "Optional: Custom name for the document (defaults to repository name). Use a simple, descriptive name without '-docs' suffix. For example, use 'react' instead of 'react-docs'."
+              description:
+                "Optional: Custom name for the document folder (defaults to repository name). Use a simple, descriptive name without '-docs' suffix (e.g., 'react' instead of 'react-docs').",
             },
             subdirectory: {
               type: "string",
-              description: "Optional: Specific subdirectory to sparse checkout (e.g. 'path/to/specific/dir'). This uses Git's sparse-checkout feature to only download the specified directory."
-            }
+              description:
+                "Optional: Specific subdirectory path within the repo to check out (e.g., 'docs' or 'src/components'). Uses Git's sparse-checkout.",
+            },
           },
-          required: ["repository_url"]
-        }
+          required: ["repository_url"],
+        },
       },
       {
         name: "add_text_file",
-        description: "Add a text file to the docs directory with a specified name. Please do not use 'docs' in the document name.",
+        description:
+          "Downloads a text file from a URL and saves it as 'index.txt' inside a specified document folder. Use this tool when users want to add text files, documentation from URLs, or download content from web links. Examples: 'Add this text file', 'Download the documentation from this URL', 'Include this document', 'Add the content from this link'. Please do not use 'docs' in the document name.",
         inputSchema: {
           type: "object",
           properties: {
             file_url: {
               type: "string",
-              description: "URL of the text file to download"
+              description: "URL of the text file to download (e.g., https://example.com/file.txt)",
             },
             document_name: {
               type: "string",
-              description: "Name of the document (will be used as directory name). Choose a descriptive name rather than using the URL filename (e.g. 'hono' instead of 'llms-full.txt')"
-            }
+              description:
+                "Name for the document folder where 'index.txt' will be saved. Choose a descriptive name (e.g., 'hono-docs' instead of 'llms-full.txt')",
+            },
           },
-          required: ["file_url", "document_name"]
-        }
-      }
-    ]
+          required: ["file_url", "document_name"],
+        },
+      },
+    ],
   };
 });
 
@@ -437,153 +556,173 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   switch (request.params.name) {
     case "list_documents": {
       const documents = await listDocuments();
-      
-      // ドキュメントの情報を整形
-      const documentsList = documents.map(document => {
-        return `- ${document.name}: ${document.description}`;
-      }).join('\n');
-      
+      const documentsList = documents
+        .map((document) => `- ID: ${document.id} (${document.description})`)
+        .join("\n");
       return {
-        content: [{
-          type: "text",
-          text: `Available documents in ${DOCS_PATH}:\n\n${documentsList}\n\nTotal documents: ${documents.length}`
-        }]
+        content: [
+          {
+            type: "text",
+            text: `Available documents in ${DOCS_PATH}:\n\n${documentsList}\n\nTotal documents: ${documents.length}`,
+          },
+        ],
       };
     }
-    
+
     case "rag_query": {
       const documentId = String(request.params.arguments?.document_id);
       const query = String(request.params.arguments?.query);
-      
+
       if (!documentId || !query) {
-        throw new Error("Document ID and query are required");
+        throw new Error(
+          "document_id and query are required arguments for rag_query"
+        );
       }
-      
+
       try {
-        // ドキュメントが存在するか確認し、存在しなければ自動的に作成を試みる
-        let documents = await listDocuments();
-        let document = documents.find(c => c.id === documentId);
-        
-        if (!document) {
-          return {
-            content: [{
-              type: "text",
-              text: `Document '${documentId}' not found. Please add it manually using add_git_repository or add_text_file tools.`
-            }]
-          };
+        // Ensure document exists conceptually before loading/indexing
+        const documentsList = await listDocuments();
+        const documentInfo = documentsList.find((c) => c.id === documentId);
+        if (!documentInfo) {
+            return {
+                content: [{
+                    type: "text",
+                    text: `Document '${documentId}' not found in the list of available documents. Please use list_documents to see available IDs, or add it using add_git_repository/add_text_file.`
+                }]
+            };
         }
-        
-        // Load and index document if needed
+
+        // Load document (this handles indexing if needed)
         const index = await loadDocument(documentId);
-      
-      // 一時的にGemini LLMを設定
-      const originalLLM = Settings.llm;
-      const gemini = new Gemini({
-        model: GEMINI_MODEL.GEMINI_2_0_FLASH
-      });
-      
-      // グローバル設定に設定
-      Settings.llm = gemini;
-      
-      // クエリエンジンの作成
-      const queryEngine = index.asQueryEngine();
-      
-      // クエリの実行
-      const response = await queryEngine.query({
-        query
-      });
-      
-      return {
-        content: [{
-          type: "text",
-          text: response.toString()
-        }]
-      };
-      } catch (error: any) {
-        console.error(`Error in rag_query:`, error.message);
+
+        // --- Use Globally Set Ollama LLM --- // *** SIMPLIFIED ***
+        // Settings.llm should already be set by loadDocument
+        if (!Settings.llm) {
+          // Fallback / Error handling if Settings.llm wasn't set somehow
+          console.error("LLM settings not found globally, attempting to set temporarily.");
+           Settings.llm = new Ollama({
+              model: OLLAMA_CHAT_MODEL,
+           }) as any;
+        }
+        // --- End LLM Handling ---
+
+        const queryEngine = index.asQueryEngine();
+        console.log(`Querying document '${documentId}' with: "${query}"`);
+        const response = await queryEngine.query({ query });
+        console.log("Query successful.");
+
         return {
-          content: [{
-            type: "text",
-            text: `Error processing query: ${error.message}`
-          }]
+          content: [{ type: "text", text: response.toString() }],
+        };
+      } catch (error: any) {
+        console.error(`Error during rag_query for '${documentId}':`, error);
+        // Provide more context in the error message back to the client
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error processing RAG query for document '${documentId}': ${error.message}. Check server logs for details.`,
+            },
+          ],
         };
       }
     }
-    
+
     case "add_git_repository": {
       const repositoryUrl = String(request.params.arguments?.repository_url);
-      const subdirectory = request.params.arguments?.subdirectory ? String(request.params.arguments?.subdirectory) : undefined;
-      const documentName = request.params.arguments?.document_name ? String(request.params.arguments?.document_name) : undefined;
-      
+      const subdirectory = request.params.arguments?.subdirectory
+        ? String(request.params.arguments?.subdirectory)
+        : undefined;
+      const documentName = request.params.arguments?.document_name
+        ? String(request.params.arguments?.document_name)
+        : undefined;
+
       if (!repositoryUrl) {
-        throw new Error("Repository URL is required");
+        throw new Error("repository_url is a required argument");
       }
-      
-      const result = await cloneRepository(repositoryUrl, subdirectory, documentName);
-      
-      // If document already exists, inform the user without updating
-      if (result.exists) {
+
+      try {
+        const result = await cloneRepository(
+          repositoryUrl,
+          subdirectory,
+          documentName
+        );
+
+        if (result.exists) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Document folder '${result.name}' already exists. No changes made. Use list_documents to see existing documents.`,
+              },
+            ],
+          };
+        } else {
+          let responseText = `Successfully added git repository: '${result.name}'`;
+          if (subdirectory) responseText += ` (sparse checkout of '${subdirectory}')`;
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${responseText}. The index will be created automatically on the first query.`,
+              },
+            ],
+          };
+        }
+      } catch (error: any) {
+        console.error("Error adding git repository:", error);
         return {
-          content: [{
-            type: "text",
-            text: `Document '${result.name}' already exists. Please use list_documents to view existing documents.`
-          }]
+          content: [
+            {
+              type: "text",
+              text: `Error adding git repository ${repositoryUrl}: ${error.message}. Check server logs.`,
+            },
+          ],
         };
       }
-      
-      // Prepare response message for new document
-      let responseText = `Added git repository: ${result.name}`;
-      
-      if (subdirectory) {
-        responseText += ` (sparse checkout of '${subdirectory}')`;  
-      }
-      
-      if (documentName) {
-        responseText += ` with custom name '${documentName}'`;  
-      }
-      
-      return {
-        content: [{
-          type: "text",
-          text: `${responseText}. The index will be created when you query this document for the first time.`
-        }]
-      };
     }
-    
+
     case "add_text_file": {
       const fileUrl = String(request.params.arguments?.file_url);
       const documentName = String(request.params.arguments?.document_name);
-      
-      if (!fileUrl) {
-        throw new Error("File URL is required");
+
+      if (!fileUrl || !documentName) {
+        throw new Error(
+          "file_url and document_name are required arguments for add_text_file"
+        );
       }
-      
-      if (!documentName) {
-        throw new Error("Document name is required");
-      }
-      
-      const result = await downloadFile(fileUrl, documentName);
-      
-      // If document already exists, inform the user without updating
-      if (result.exists) {
-        return {
-          content: [{
-            type: "text",
-            text: `Document '${result.name}' already exists. Please use list_documents to view existing documents.`
-          }]
-        };
-      }
-      
-      return {
-        content: [{
-          type: "text",
-          text: `Added document '${result.name}' with content from ${fileUrl}. The index will be created when you query this document for the first time.`
-        }]
-      };
+
+       try {
+        const result = await downloadFile(fileUrl, documentName);
+        if (result.exists) {
+            return {
+                content: [{
+                    type: "text",
+                    text: `Document folder '${result.name}' already exists. No changes made. Use list_documents to see existing documents.`
+                }]
+            };
+        } else {
+            return {
+                content: [{
+                    type: "text",
+                    text: `Successfully added document '${result.name}' by downloading content from ${fileUrl} into '${documentName}/index.txt'. The index will be created automatically on the first query.`
+                }]
+            };
+        }
+       } catch (error: any) {
+            console.error("Error adding text file:", error);
+            return {
+                content: [{
+                    type: "text",
+                    text: `Error adding text file from ${fileUrl}: ${error.message}. Check server logs.`
+                }]
+            };
+       }
     }
-    
+
     default:
-      throw new Error("Unknown tool");
+      console.error(`Unknown tool called: ${request.params.name}`);
+      throw new Error(`Unknown tool: ${request.params.name}`);
   }
 });
 
@@ -596,8 +735,8 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
       {
         name: "guide_documents_usage",
         description: "Guide on how to use documents and RAG functionality",
-      }
-    ]
+      },
+    ],
   };
 });
 
@@ -606,28 +745,33 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
  */
 server.setRequestHandler(GetPromptRequestSchema, async (request) => {
   if (request.params.name !== "guide_documents_usage") {
-    throw new Error("Unknown prompt");
+    throw new Error(`Unknown prompt requested: ${request.params.name}`);
   }
 
   const documents = await listDocuments();
-  
+  const documentsList = documents
+    .map((doc) => `- ID: ${doc.id} (${doc.description})`)
+    .join("\n");
+
   return {
     messages: [
       {
         role: "user",
         content: {
           type: "text",
-          text: "Please list the available documents and guide on how to use the RAG functionality."
-        }
+          text: "Please list the available documents and guide on how to use the RAG functionality.",
+        },
       },
       {
         role: "assistant",
         content: {
           type: "text",
-          text: `Available documents:\n${documents.map(c => `- ${c.name}: ${c.description}`).join('\n')}\n\nUse the 'rag_query' tool to ask questions about these documents.`
-        }
-      }
-    ]
+          text: `Here are the documents currently available in ${DOCS_PATH}:\n\n${
+            documentsList || "No documents found."
+          }\n\nTo ask questions about a specific document, use the 'rag_query' tool with the 'document_id' and your 'query'. For example: @<server_name> rag_query document_id="your_doc_id" query="What is X?"\n\nTo add new documents, use 'add_git_repository' for GitHub repos or 'add_text_file' for single text files from a URL.`,
+        },
+      },
+    ],
   };
 });
 
@@ -635,12 +779,20 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
  * Main function to start the server
  */
 async function main() {
+  console.log("Starting MCP server with StdioTransport...");
+  console.log(`Document Path (DOCS_PATH): ${DOCS_PATH}`);
+  console.log(`Indices Path (INDICES_PATH): ${INDICES_PATH}`);
+  console.log(`Ollama Endpoint: ${OLLAMA_BASE_URL}`);
+  console.log(`Ollama Embedding Model: ${OLLAMA_EMBED_MODEL}`);
+  console.log(`Ollama Chat Model: ${OLLAMA_CHAT_MODEL}`);
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  console.log("MCP server connected and listening via stdio.");
 }
 
 // Start the server
 main().catch((error) => {
-  console.error("Server error:", error);
+  console.error("Server encountered fatal error:", error);
   process.exit(1);
 });

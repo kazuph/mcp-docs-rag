@@ -1,12 +1,12 @@
 {
-  "name": "@kazuph/mcp-docs-rag",
-  "version": "0.5.0",
-  "description": "RAG (Retrieval-Augmented Generation) MCP server for documents using Gemini",
-  "author": "kazuph",
+  "name": "@SplicedMind/mcp-rag",
+  "version": "1.0.0",
+  "description": "RAG (Retrieval-Augmented Generation) MCP server for documents using Ollama",
+  "author": "SplicedMind",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "@kazuph/mcp-docs-rag": "./build/index.js"
+    "@SplicedMind/mcp-rag": "./build/index.js"
   },
   "files": [
     "build"
@@ -16,7 +16,7 @@
     "model-context-protocol",
     "rag",
     "documents",
-    "gemini",
+    "ollama",
     "llamaindex"
   ],
   "publishConfig": {
@@ -24,18 +24,18 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kazuph/mcp-docs-rag.git"
+    "url": "https://github.com/SplicedMind/mcp-rag.git"
   },
   "engines": {
     "node": ">=18.0.0"
   },
   "mcp": {
     "serverType": "docs-rag",
-    "apiKeyRequirements": [
-      "GEMINI_API_KEY"
-    ],
     "environmentVariables": {
-      "DOCS_PATH": "Path to documents directory"
+      "DOCS_PATH": "Path to documents directory",
+      "OLLAMA_BASE_URL": "Ollama server URL (default: http://localhost:11434)",
+      "OLLAMA_EMBED_MODEL": "Ollama embedding model (default: nomic-embed-text)",
+      "OLLAMA_CHAT_MODEL": "Ollama chat model (default: llama3.1)"
     },
     "capabilities": [
       "rag",
@@ -49,13 +49,13 @@
     "inspector": "npx @modelcontextprotocol/inspector build/index.js"
   },
   "dependencies": {
-    "@llamaindex/google": "^0.1.0",
+    "@llamaindex/ollama": "^0.1.23",
     "@modelcontextprotocol/sdk": "0.6.0",
     "llamaindex": "^0.9.9"
   },
   "devDependencies": {
     "@types/node": "^20.11.24",
-    "typescript": "^5.3.3",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "typescript": "^5.3.3"
   }
 }
