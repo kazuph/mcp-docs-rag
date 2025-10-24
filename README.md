@@ -111,6 +111,8 @@ This server uses Ollama for local document indexing and querying. You can config
 - `OLLAMA_BASE_URL`: Ollama server URL (default: `http://localhost:11434`)
 - `OLLAMA_EMBED_MODEL`: Embedding model name (default: `nomic-embed-text`)
 - `OLLAMA_CHAT_MODEL`: Chat model name (default: `llama3.1`)
+- `CHUNK_SIZE`: Size of text chunks for indexing (default: `1000`)
+- `CHUNK_OVERLAP`: Overlap between chunks (default: `200`)
 
 ## Installation
 
@@ -130,7 +132,9 @@ On Linux: `~/.config/Claude/claude_desktop_config.json`
         "DOCS_PATH": "/Users/username/docs",
         "OLLAMA_BASE_URL": "http://localhost:11434",
         "OLLAMA_EMBED_MODEL": "nomic-embed-text",
-        "OLLAMA_CHAT_MODEL": "llama3.1"
+        "OLLAMA_CHAT_MODEL": "llama3.1",
+        "CHUNK_SIZE": "1000",
+        "CHUNK_OVERLAP": "200"
       }
     }
   }

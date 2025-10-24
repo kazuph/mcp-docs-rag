@@ -42,6 +42,11 @@ const OLLAMA_EMBED_MODEL = process.env.OLLAMA_EMBED_MODEL || "nomic-embed-text";
 const OLLAMA_CHAT_MODEL = process.env.OLLAMA_CHAT_MODEL || "llama3.1";
 // --- End Ollama Configuration ---
 
+// --- Chunking Configuration ---
+const CHUNK_SIZE = parseInt(process.env.CHUNK_SIZE || "1000");
+const CHUNK_OVERLAP = parseInt(process.env.CHUNK_OVERLAP || "200");
+// --- End Chunking Configuration ---
+
 // Get docs path from environment variable, with fallback
 export const DOCS_PATH =
   process.env.DOCS_PATH ||
@@ -138,6 +143,40 @@ export async function listDocuments(): Promise<
 }
 
 /**
+ * Split large text into chunks with overlap
+ */
+function splitTextIntoChunks(text: string, chunkSize: number, chunkOverlap: number): string[] {
+  if (text.length <= chunkSize) {
+    return [text];
+  }
+  
+  const chunks: string[] = [];
+  let start = 0;
+  
+  while (start < text.length) {
+    let end = start + chunkSize;
+    
+    // Try to break at sentence boundary if possible
+    if (end < text.length) {
+      const lastSentenceEnd = text.lastIndexOf('.', end);
+      const lastNewline = text.lastIndexOf('\n', end);
+      const breakPoint = Math.max(lastSentenceEnd, lastNewline);
+      
+      if (breakPoint > start + chunkSize * 0.5) { // Only use break point if it's not too far back
+        end = breakPoint + 1;
+      }
+    }
+    
+    chunks.push(text.slice(start, end));
+    start = end - chunkOverlap;
+    
+    if (start >= text.length) break;
+  }
+  
+  return chunks;
+}
+
+/**
  * Recursively reads files in a directory for indexing.
  * @param dirPath The directory path to read.
  * @returns An array of LlamaIndex Document objects.
@@ -227,12 +266,22 @@ export async function loadDocument(
     console.log(`Indexing file: ${documentInfo.path}`);
     try {
         const text = fs.readFileSync(documentInfo.path, "utf-8");
-        llamaDocs = [
+        
+        // Split large files into chunks
+        const textChunks = splitTextIntoChunks(text, CHUNK_SIZE, CHUNK_OVERLAP);
+        console.log(`Split file into ${textChunks.length} chunks`);
+        
+        llamaDocs = textChunks.map((chunk, index) => 
             new Document({
-            text,
-            metadata: { name: documentInfo.id, source: documentInfo.path },
-            }),
-        ];
+                text: chunk,
+                metadata: { 
+                    name: documentInfo.id, 
+                    source: documentInfo.path,
+                    chunkIndex: index,
+                    totalChunks: textChunks.length
+                },
+            })
+        );
     } catch(error: any) {
         throw new Error(`Failed to read document file ${documentInfo.path}: ${error.message}`);
     }
@@ -269,6 +318,8 @@ export async function loadDocument(
 
   // Create index
   console.log(`Creating or loading index for '${documentId}'...`);
+  console.log(`Using chunk size: ${CHUNK_SIZE}, chunk overlap: ${CHUNK_OVERLAP}`);
+  
   const index = await VectorStoreIndex.fromDocuments(llamaDocs, {
     storageContext,
   });
